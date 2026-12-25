@@ -8,9 +8,19 @@ def credentials():
 def test_auth_and_private_tests():
     with TestClient(app) as c:
         assert c.post('/api/auth/register', json=credentials()).status_code == 201
-        q = c.get('/api/questions').json()['items'][0]
-        detail = c.get('/api/questions/' + q['slug']).json()
-        assert len(detail['tests']) == 5
+        created = c.post('/api/questions', json={
+            'title': 'Visibility ' + uuid4().hex, 'statement': 'Echo input',
+            'tests': [
+                {'input': 'public', 'expected_output': 'public', 'is_hidden': False},
+                {'input': 'private', 'expected_output': 'secret', 'is_hidden': True},
+            ],
+        })
+        assert created.status_code == 201
+        response = c.get('/api/questions/' + created.json()['slug'])
+        assert response.status_code == 200
+        cases = response.json()['tests']
+        assert [(t['input'], t['expected_output']) for t in cases] == [('public', 'public')]
+        assert 'secret' not in response.text
 
 def test_custom_question_and_progress():
     with TestClient(app) as c:
