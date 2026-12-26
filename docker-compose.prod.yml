@@ -1,0 +1,75 @@
+name: codeprince
+# Production stack for ONE Ubuntu VM:  web (HTTPS) + queue worker + MySQL + Redis + Judge0.
+#   cp deploy/.env.production.example .env.production   (fill it in)
+#   docker compose -f docker-compose.prod.yml --env-file .env.production up -d --build
+#   (also create judge0.env from deploy/judge0.env.example)
+#   docker compose -f docker-compose.prod.yml --env-file .env.production up -d --scale worker=6   (more judge capacity)
+x-app: &app
+  build: .
+  image: codeprince-app
+  env_file: .env.production
+  restart: unless-stopped
+  depends_on: [mysql, redis]
+
+x-judge0: &judge0
+  image: judge0/judge0:1.13.1
+  env_file: judge0.env        # separate file: Judge0 reads REDIS_HOST/REDIS_PASSWORD too
+  privileged: true            # isolate sandbox; the VM must use cgroup v1 (see deploy/setup-vm.sh)
+  restart: unless-stopped
+  depends_on: [judge-db, judge-redis]
+
+services:
+  caddy:                       # the only service with published ports
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment: { SERVER_NAME: "${SERVER_NAME:-:80}" }
+    ports: ["80:80", "443:443"]
+    volumes: [./deploy/Caddyfile:/etc/caddy/Caddyfile:ro, caddy-data:/data, caddy-config:/config]
+    depends_on: [web]
+
+  web:
+    <<: *app
+    environment: { RUN_MIGRATIONS: "1" }
+
+  queue:                       # runs submissions; raise --scale queue=N if the queue backs up
+    <<: *app
+    # submit first, then run, then default (jobs queued before JUDGE_QUEUE_* was set)
+    command: python -m backend.manage worker --queues submit,run,default
+    healthcheck: { disable: true }   # the image's web healthcheck doesn't apply to a worker
+
+  mysql:
+    image: mysql:8.0
+    restart: unless-stopped
+    command: ["--innodb-buffer-pool-size=256M", "--performance-schema=OFF", "--max-connections=100"]   # small VM
+    environment:
+      MYSQL_DATABASE: ${DB_DATABASE}
+      MYSQL_USER: ${DB_USERNAME}
+      MYSQL_PASSWORD: ${DB_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD}
+    volumes: [mysql-data:/var/lib/mysql]
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "noeviction", "--requirepass", "${REDIS_PASSWORD}"]
+    volumes: [redis-data:/data]
+
+  # ---- Judge0 (internal only: never published to the internet) ----
+  server:
+    <<: *judge0
+    hostname: judge0
+  worker:
+    <<: *judge0
+    command: ["./scripts/workers"]
+  judge-db:
+    image: postgres:16.2
+    restart: unless-stopped
+    env_file: judge0.env
+    volumes: [judge-db-data:/var/lib/postgresql/data]
+  judge-redis:
+    image: redis:7.2.4
+    restart: unless-stopped
+    env_file: judge0.env
+    command: ["bash", "-c", 'docker-entrypoint.sh --appendonly no --requirepass "$$REDIS_PASSWORD"']
+
+volumes: { caddy-data: {}, caddy-config: {}, mysql-data: {}, redis-data: {}, judge-db-data: {} }

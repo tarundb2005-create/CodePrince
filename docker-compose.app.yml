@@ -1,0 +1,61 @@
+name: codeprince
+# MACHINE A (application, trusted): web (HTTPS) + queue workers + MySQL + Redis.
+# Judge0 is NOT here: it runs on Machine B (docker-compose.judge.yml) and is reached over a private link.
+#   cp deploy/.env.production.example .env.production   (fill it in; set JUDGE0_URL to Machine B's private address)
+#   docker compose -f docker-compose.app.yml --env-file .env.production up -d --build
+# One-VM fallback: use docker-compose.prod.yml instead.
+x-app: &app
+  build: .
+  image: codeprince-app
+  env_file: .env.production
+  restart: unless-stopped
+  depends_on: [mysql, redis]
+
+services:
+  caddy:                       # the only service with published ports
+    image: caddy:2-alpine
+    restart: unless-stopped
+    environment: { SERVER_NAME: "${SERVER_NAME:-:80}" }
+    ports: ["80:80", "443:443"]
+    volumes: [./deploy/Caddyfile:/etc/caddy/Caddyfile:ro, caddy-data:/data, caddy-config:/config]
+    depends_on: [web]
+
+  web:
+    <<: *app
+    environment: { RUN_MIGRATIONS: "1" }
+
+  # Two worker pools so Run (a student waiting at the editor) is never starved by a long Submit backlog:
+  # each pool prefers its own queue and helps with the other only when idle.
+  # Each worker holds one job while Judge0 runs it, so total workers = runs in flight: keep it near the judge's
+  # usable cores (raise with `up -d --scale queue-submit=N --scale queue-run=N`; needs Docker Compose v2).
+  queue-submit:                # sends jobs to Judge0 over HTTP and waits; it runs no student code itself
+    <<: *app
+    command: python -m backend.manage worker --queues submit,run,default
+    deploy: { replicas: 4 }
+    healthcheck: { disable: true }
+
+  queue-run:
+    <<: *app
+    command: python -m backend.manage worker --queues run,submit,default
+    deploy: { replicas: 2 }
+    healthcheck: { disable: true }
+
+  mysql:
+    image: mysql:8.0
+    restart: unless-stopped
+    # buffer pool sized for an 8 GB machine shared with the app and Redis; revisit after the load test
+    command: ["--innodb-buffer-pool-size=1G", "--performance-schema=OFF", "--max-connections=150"]
+    environment:
+      MYSQL_DATABASE: ${DB_DATABASE}
+      MYSQL_USER: ${DB_USERNAME}
+      MYSQL_PASSWORD: ${DB_PASSWORD}
+      MYSQL_ROOT_PASSWORD: ${DB_ROOT_PASSWORD}
+    volumes: [mysql-data:/var/lib/mysql]
+
+  redis:                       # queues, sessions, cache. Never evict: a dropped key is a lost job or a logged-out student.
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "512mb", "--maxmemory-policy", "noeviction", "--requirepass", "${REDIS_PASSWORD}"]
+    volumes: [redis-data:/data]
+
+volumes: { caddy-data: {}, caddy-config: {}, mysql-data: {}, redis-data: {} }
