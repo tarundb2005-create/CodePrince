@@ -1,0 +1,42 @@
+name: API tests and container health
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements-dev.txt
+      - run: python -m pytest -q --durations=3
+  container:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and smoke-test the app in a disposable container
+        run: |
+          set -eu
+          docker build -t verify-app .
+          docker run -d --name app -p 127.0.0.1:18080:8000 \
+            -e RUN_MIGRATIONS=1 -e WEB_WORKERS=1 \
+            -e DATABASE_URL=sqlite:////tmp/codeprince-ci.sqlite verify-app
+          trap 'docker rm -f app' EXIT
+          for attempt in {1..30}; do
+            if curl -fsS http://127.0.0.1:18080/up > health.json; then
+              python3 -c "import json; assert json.load(open('health.json'))['status'] == 'ok'"
+              curl -fsS -o /dev/null http://127.0.0.1:18080/login
+              exit 0
+            fi
+            sleep 2
+          done
+          docker logs app
+          exit 1
